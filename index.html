@@ -842,12 +842,13 @@ table.matrix td:first-child, table.matrix th:first-child { position: sticky; lef
     bank: { name: '통장·현금', icon: '💳', add: '통장', color: '#3182f6' },
     saving: { name: '적금·예금', icon: '🐷', add: '적금', color: '#f28b24' },
     stock: { name: '주식·투자', icon: '📈', add: '종목', color: '#12a37a' },
+    cash: { name: '환전한 돈', icon: '💵', add: '환전한 돈', color: '#c2410c' },
     etc: { name: '부동산·연금·기타', icon: '🏠', add: '자산', color: '#8a5cf0' },
     loan: { name: '대출', icon: '🧾', add: '대출' },
     iou: { name: '대여·차입', icon: '🤝', add: '빌린 돈', color: '#d6457f' },
     insurance: { name: '보험', icon: '🛡️', add: '보험' }
   };
-  const POSITIVE = ['bank', 'saving', 'stock', 'etc'];
+  const POSITIVE = ['bank', 'saving', 'stock', 'cash', 'etc'];
   const payDate = (day, month) => `${month}-${String(Math.min(day || 1, Number(lastDay(month).slice(8)))).padStart(2, '0')}`;
   // from 다음 날부터 to까지 돌아오는 납입일 수
   function paydays(day, from, to) {
@@ -873,9 +874,12 @@ table.matrix td:first-child, table.matrix th:first-child { position: sticky; lef
     }
     return a.amount || 0;
   }
-  const costOf = a => Math.round((a.qty || 0) * (a.avg || 0) * stockRate(a));
+  // 살 때 환율(fx)을 적은 미국 주식은 그 환율로, 안 적었으면 지금 환율로 산 금액을 계산합니다.
+  const costOf = a => Math.round((a.qty || 0) * (a.avg || 0) * (a.currency === 'USD' && a.fx ? a.fx : stockRate(a)));
   const total = items => items.reduce((all, a) => all + valueOf(a), 0);
-  const ofKind = (kind, items = data.assets) => items.filter(a => a.kind === kind);
+  // 환전한 돈은 저장할 때는 주식·투자와 같은 kind를 쓰고, 화면에서만 다른 칸으로 나눕니다.
+  const kindOf = a => isCash(a) ? 'cash' : a.kind;
+  const ofKind = (kind, items = data.assets) => items.filter(a => kindOf(a) === kind);
   function netWorth(items = data.assets) {
     const a = total(items.filter(x => POSITIVE.includes(x.kind))) + iou('lent', items);
     const d = total(ofKind('loan', items)) + iou('owed', items);
@@ -899,6 +903,26 @@ table.matrix td:first-child, table.matrix th:first-child { position: sticky; lef
     const rate = (a.rate || 0) / 100;
     const interest = !months || !rate ? 0 : isDeposit(a) ? principal * rate * months / 12 : (a.monthly || 0) * months * (months + 1) / 2 * rate / 12;
     return { principal, interest: Math.round(interest * 0.846) };
+  }
+  // from 다음 날부터 to까지 보험료를 낸 횟수
+  function premiumDays(a, from, to) {
+    if (a.cycle !== 'year') return paydays(a.day, from, to);
+    let count = 0;
+    for (let year = Number(from.slice(0, 4)); year <= Number(to.slice(0, 4)); year++) {
+      const date = payDate(a.day, `${year}-${String(a.month || 1).padStart(2, '0')}`);
+      if (date > from && date <= to) count++;
+    }
+    return count;
+  }
+  // 지금까지 낸 보험료. 직접 적은 총액(paid)이 있으면 그 뒤로 낸 만큼 더하고, 없으면 가입일부터 계산합니다. 알 수 없으면 null
+  function paidPremium(a) {
+    const until = a.end && a.end < todayDate ? a.end : todayDate;
+    if (a.paid) return a.paid + (a.monthly || 0) * premiumDays(a, a.paidAsOf || todayDate, until);
+    if (!a.start) return null;
+    if (a.start > until) return 0;
+    // 첫 보험료는 가입한 날 내고, 다음 달(1년에 한 번이면 다음 해)부터 정해진 날에 낸다고 봅니다.
+    const next = a.cycle === 'year' ? shiftDate(a.start, 60) : lastDay(a.start.slice(0, 7));
+    return (a.monthly || 0) * (1 + premiumDays(a, next, until));
   }
   const monthlyPremium = items => Math.round(items.reduce((all, a) => all + (a.cycle === 'year' ? (a.monthly || 0) / 12 : a.monthly || 0), 0));
 
@@ -938,7 +962,7 @@ table.matrix td:first-child, table.matrix th:first-child { position: sticky; lef
   function assetRow(a) {
     let end;
     if (a.kind === 'iou') end = h('b', { className: leftOf(a) ? '' : 'muted' }, leftOf(a) ? (a.dir === 'owed' ? '−' : '') + won(leftOf(a)) : '완료');
-    else if (a.kind === 'insurance') end = h('b', won(a.monthly || 0));
+    else if (a.kind === 'insurance') { const paid = paidPremium(a); end = [h('b', won(a.monthly || 0)), paid === null ? null : h('small', `총 ${won(paid)}`)]; }
     else if (a.kind === 'stock') {
       const gain = valueOf(a) - costOf(a), cost = costOf(a);
       end = [h('b', won(valueOf(a))), cost ? h('small.' + (gain > 0 ? 'up' : gain < 0 ? 'down' : 'num'), `${signed(gain)} (${percent(gain / cost)})`) : null];
@@ -956,6 +980,7 @@ table.matrix td:first-child, table.matrix th:first-child { position: sticky; lef
 
   function assetSheet(kind, old) {
     if (kind === 'iou') return iouSheet(old);
+    if (kind === 'cash') return cashSheet(old);
     if (old && isCash(old)) return cashSheet(old);
     const a = old || { kind, owner: 'joint' };
     const meta = ASSET[kind];
@@ -988,6 +1013,8 @@ table.matrix td:first-child, table.matrix th:first-child { position: sticky; lef
     if (kind === 'stock') {
       currency = choice([['KRW', '원'], ['USD', '달러']], a.currency || 'KRW', refresh, 'seg');
       f.qty = decimalInput(a.qty); f.avg = decimalInput(a.avg); f.price = decimalInput(old ? priceOf(a) : a.price);
+      f.fx = decimalInput(a.fx, { placeholder: '모르면 비워 두세요' });
+      f.fxField = h('div', { style: 'display:grid;gap:6px' }, field('살 때 환율 (1달러에 몇 원)', f.fx), h('p.note', '적으면 환율 차이까지 넣어 원화 수익을 계산해요. 여러 번 나눠 샀다면 평균 환율을 적어 주세요.'));
       f.code = text(a.code, '예: 005930, AAPL', 20);
       body.push(stockFinder(f.name, hit => {
         f.name.value = hit.name; f.code.value = hit.code;
@@ -995,11 +1022,18 @@ table.matrix td:first-child, table.matrix th:first-child { position: sticky; lef
         currency.querySelectorAll('button').forEach((b, i) => b.setAttribute('aria-pressed', String(['KRW', 'USD'][i] === currency.value)));
         fetchPrice(hit.code).then(price => { if (price) { f.price.value = String(price); refresh(); } });
         refresh();
-      }), currency, h('div.two', field('종목코드', f.code), field('보유 수량 (주)', f.qty)), h('div.two', field('평균 매수가', f.avg), field('현재가', f.price)));
+      }), currency, h('div.two', field('종목코드', f.code), field('보유 수량 (주)', f.qty)), h('div.two', field('평균 매수가', f.avg), field('현재가', f.price)), f.fxField);
     }
     if (kind === 'saving' || kind === 'loan') extra.push(field('금리 (연 %)', f.rate));
     if (f.start) extra.push(h('div.two', field(kind === 'insurance' ? '가입일' : '시작일', f.start), field(kind === 'insurance' ? '납입 끝나는 날' : '만기일', f.end)));
-    if (kind === 'saving') body.push(...extra.splice(0));
+    if (kind === 'saving' || kind === 'insurance') body.push(...extra.splice(0));
+    let keepPaid = null;
+    if (kind === 'insurance') {
+      f.paid = moneyInput(a.paid ? paidPremium(a) : 0, { placeholder: '비우면 가입일로 계산' });
+      f.paid.addEventListener('input', () => { f.paidTouched = true; });
+      keepPaid = switchRow('지난 보험료는 그대로 두기', '보험료가 중간에 바뀐 거라면 켜 두세요. 잘못 적어 고치는 거라면 꺼 주세요.', true, refresh);
+      body.push(h('div', { style: 'display:grid;gap:6px' }, field('지금까지 낸 보험료 총액 (원)', f.paid), h('p.note', '보험사 앱에 나온 금액을 적으면 가장 정확해요. 그 뒤로 내는 보험료는 자동으로 더해져요.')), keepPaid);
+    }
     body.push(h('div.field', kind === 'insurance' ? '누구 보험인가요?' : '누구 것인가요?', owner));
     if (['saving', 'loan', 'insurance'].includes(kind)) {
       auto = switchRow('매달 내역에도 자동 기록', '', old ? !!a.auto : true, () => { auto.touched = true; refresh(); });
@@ -1016,6 +1050,14 @@ table.matrix td:first-child, table.matrix th:first-child { position: sticky; lef
       if (f.monthly) Object.assign(next, { monthly: parseAmount(f.monthly.value), day: Number(f.day.value), start: f.start.value, end: f.end.value, auto: auto.input.checked });
       if (f.pay) Object.assign(next, f.pay.read());
       if (f.rate) next.rate = parseDecimal(f.rate.value);
+      if (f.paid) {
+        const typed = parseAmount(f.paid.value);
+        const changed = old && ['monthly', 'day', 'cycle', 'month'].some(key => next[key] !== a[key]);
+        const before = old ? paidPremium(a) : null;
+        keepPaid.hidden = !(changed && before && !f.paidTouched && next.start === a.start && next.end === a.end);
+        if (f.paidTouched) Object.assign(next, { paid: typed, paidAsOf: typed ? todayDate : '' });
+        else if (!keepPaid.hidden && keepPaid.input.checked) Object.assign(next, { paid: before, paidAsOf: todayDate });
+      }
       if (isDeposit(next)) Object.assign(next, { monthly: 0, auto: false });
       if (f.amount) {
         next.amount = parseAmount(f.amount.value);
@@ -1023,7 +1065,7 @@ table.matrix td:first-child, table.matrix th:first-child { position: sticky; lef
         // 모은 돈을 비워 두면 시작일부터 넣은 횟수로 계산합니다.
         if (kind === 'saving' && !isDeposit(next) && !next.amount && next.start && next.start <= todayDate) next.amount = next.monthly * paydays(next.day, shiftDate(next.start, -1), todayDate);
       }
-      if (kind === 'stock') Object.assign(next, { currency: currency.value, code: f.code.value.trim().toUpperCase(), qty: parseDecimal(f.qty.value), avg: parseDecimal(f.avg.value), price: parseDecimal(f.price.value) });
+      if (kind === 'stock') Object.assign(next, { currency: currency.value, code: f.code.value.trim().toUpperCase(), qty: parseDecimal(f.qty.value), avg: parseDecimal(f.avg.value), price: parseDecimal(f.price.value), fx: currency.value === 'USD' ? parseDecimal(f.fx.value) : 0 });
       return next;
     }
     function refresh() {
@@ -1033,6 +1075,7 @@ table.matrix td:first-child, table.matrix th:first-child { position: sticky; lef
         f.amount.placeholder = isDeposit(next) ? '0' : '비우면 시작일로 계산';
         payRow.hidden = isDeposit(next);
       }
+      if (f.fxField) f.fxField.hidden = currency.value !== 'USD';
       if (cycle) f.monthField.hidden = cycle.value !== 'year';
       if (auto) {
         const twin = next.monthly && data.recurring.find(r => r.active && r.kind === 'expense' && r.amount === next.monthly && r.assetId !== a.id);
@@ -1045,12 +1088,17 @@ table.matrix td:first-child, table.matrix th:first-child { position: sticky; lef
         const m = maturity(next);
         if (m && m.principal) { lines.push(['만기에 모이는 원금', won(m.principal)]); if (m.interest) lines.push(['예상 이자 (세금 뗀 뒤)', '약 ' + won(m.interest)], ['만기 예상 금액', '약 ' + won(m.principal + m.interest)]); }
       }
+      if (kind === 'insurance') { const paid = paidPremium(next); if (paid !== null) lines.push([next.paid ? '지금까지 낸 보험료' : '지금까지 낸 보험료 (계산)', won(paid)]); }
       if (kind === 'stock' && next.qty && next.price) {
         const plain = { ...next, code: '' }; // 적어 둔 현재가로 미리 계산
         const gain = valueOf(plain) - costOf(next);
-        if (next.currency === 'USD') lines.push(['적용 환율', `1달러 ${fmt(usdRate())}원`]);
+        if (next.currency === 'USD') lines.push(['지금 환율', `1달러 ${fmt(usdRate())}원`]);
         lines.push(['평가 금액', won(valueOf(plain))]);
         if (next.avg) lines.push(['수익', `${signed(gain)}원 (${percent(gain / costOf(next))})`]);
+        if (next.avg && next.currency === 'USD' && next.fx) {
+          const byRate = Math.round(next.qty * next.avg * (usdRate() - next.fx));
+          lines.push(['　주가 차이', signed(gain - byRate) + '원'], ['　환율 차이', signed(byRate) + '원']);
+        }
       }
       info.hidden = !lines.length;
       info.replaceChildren(...lines.map(([k, v]) => h('div', h('span', k), h('b.num', v))));
@@ -1059,7 +1107,8 @@ table.matrix td:first-child, table.matrix th:first-child { position: sticky; lef
       const submit = () => {
         const next = read();
         if (!next.name) { f.name.focus(); return sheet.error('이름을 적어 주세요.'); }
-        if (kind === 'stock' && (![next.qty, next.avg, next.price].every(Number.isFinite) || !next.qty)) return sheet.error('수량과 가격을 숫자로 적어 주세요.');
+        if (kind === 'stock' && (![next.qty, next.avg, next.price, next.fx].every(Number.isFinite) || !next.qty)) return sheet.error('수량, 가격, 환율을 숫자로 적어 주세요.');
+        if (kind === 'stock' && next.fx && (next.fx < 500 || next.fx > 5000)) return sheet.error('살 때 환율은 1달러에 몇 원인지 적어 주세요. 예: 1380');
         if (f.rate && !(next.rate >= 0 && next.rate <= 100)) return sheet.error('금리를 확인해 주세요. 예: 3.5');
         if (kind === 'insurance' && !next.monthly) return sheet.error('보험료를 적어 주세요.');
         if (kind === 'saving' && !next.amount && !next.monthly) return sheet.error('모은 돈이나 매달 넣는 돈을 적어 주세요.');
@@ -1086,7 +1135,7 @@ table.matrix td:first-child, table.matrix th:first-child { position: sticky; lef
   }
 
   function pricesSheet() {
-    const stocks = ofKind('stock').filter(a => !isCash(a));
+    const stocks = ofKind('stock');
     const inputs = stocks.map(a => decimalInput(priceOf(a)));
     const usd = decimalInput(usdRate());
     const hasUsd = stocks.some(a => a.currency === 'USD');
@@ -1575,14 +1624,18 @@ table.matrix td:first-child, table.matrix th:first-child { position: sticky; lef
         const list = ofKind(kind, items).sort((x, y) => (kind === 'iou' ? !leftOf(x) - !leftOf(y) || x.dir.localeCompare(y.dir) : 0) || valueOf(y) - valueOf(x) || (y.monthly || 0) - (x.monthly || 0));
         let head = won(total(list)), hint = null;
         if (kind === 'iou') { head = null; if (list.length) hint = h('div.trio', { style: 'grid-template-columns:repeat(2,minmax(0,1fr));margin:0 0 8px' }, [['받을 돈', 'lent'], ['갚을 돈', 'owed']].map(([label, dir]) => h('div', h('small', label), h('b', won(iou(dir, list)))))); }
-        if (kind === 'insurance') { head = '매달 ' + won(monthlyPremium(list)); }
-        if (kind === 'stock' && list.length) {
-          const known = list.filter(costOf), cost = known.reduce((t, x) => t + costOf(x), 0), gain = total(known) - cost; // 산 가격을 아는 것만
-          if (cost) hint = h('p.num', { style: 'font-size:15px' }, '전체 수익 ', h('b', { className: gain > 0 ? 'up' : gain < 0 ? 'down' : '' }, `${signed(gain)}원 (${percent(gain / cost)})`));
+        if (kind === 'insurance') {
+          head = null;
+          const paid = list.map(paidPremium), known = paid.filter(x => x !== null), missing = list.length - known.length;
+          if (list.length) hint = [h('div.trio', { style: 'grid-template-columns:repeat(2,minmax(0,1fr));margin:0 0 8px' }, h('div', h('small', '매달 보험료'), h('b', won(monthlyPremium(list)))), h('div', h('small', '지금까지 낸 총액'), h('b', known.length ? won(known.reduce((t, x) => t + x, 0)) : '아직 몰라요'))),
+            missing ? h('p.note', `${missing}건은 총액을 알 수 없어 빠졌어요. 눌러서 가입일이나 낸 금액을 적어 주세요.`) : null];
         }
-        return h('section.card', { id: 'kind-' + kind }, h('div.head', h('h2', meta.name), list.length && head ? h('b.num', head) : null), hint, kind === 'stock' && list.length ? priceStatus() : null, list.map(assetRow),
-          h('div.btns', { style: 'margin-top:8px' }, h('button.btn', { onclick: () => assetSheet(kind) }, kind === 'iou' ? '+ 기록 추가' : `+ ${meta.add} 추가`), kind === 'stock' ? h('button.btn', { onclick: () => cashSheet() }, '+ 환전한 돈') : null),
-          kind === 'stock' && list.some(x => !isCash(x)) ? h('button.btn', { style: 'width:100%;margin-top:8px', onclick: pricesSheet }, '현재가 직접 고치기') : null);
+        if (['stock', 'cash'].includes(kind) && list.length) {
+          const known = list.filter(costOf), cost = known.reduce((t, x) => t + costOf(x), 0), gain = total(known) - cost; // 산 가격을 아는 것만
+          if (cost) hint = h('p.num', { style: 'font-size:15px' }, kind === 'cash' ? '환차익 ' : '전체 수익 ', h('b', { className: gain > 0 ? 'up' : gain < 0 ? 'down' : '' }, `${signed(gain)}원 (${percent(gain / cost)})`));
+        }
+        return h('section.card', { id: 'kind-' + kind }, h('div.head', h('h2', meta.name), list.length && head ? h('b.num', head) : null), hint, ['stock', 'cash'].includes(kind) && list.length ? priceStatus(kind) : null, kind === 'cash' ? cashGroups(list).sort((x, y) => y.value - x.value).map(cashRow) : list.map(assetRow),
+          h('div.btns', { style: 'margin-top:8px' }, h('button.btn', { onclick: () => assetSheet(kind) }, kind === 'iou' ? '+ 기록 추가' : `+ ${meta.add} 추가`), kind === 'stock' && list.length ? h('button.btn', { onclick: pricesSheet }, '현재가 직접 고치기') : null));
       })];
   }
 
@@ -1899,12 +1952,22 @@ table.matrix td:first-child, table.matrix th:first-child { position: sticky; lef
   function fetchPrice(code) {
     if (!code || DEMO) return Promise.resolve(DEMO ? { '005930': 74500, '035420': 108500, SPY: 548, AAPL: 231, [FX]: 1400, 'JPYKRW=X': 9.4, 'EURKRW=X': 1610 }[code] || 0 : 0);
     if (isKorean(code)) return firstPrice([[`https://polling.finance.naver.com/api/realtime/domestic/stock/${code}`, x => x?.datas?.[0]?.closePrice], yahoo(code + '.KS'), yahoo(code + '.KQ')]);
+    if (/^[A-Z]{3}KRW=X$/.test(code)) return fetchRate(code.slice(0, 3));
     return firstPrice([yahoo(code.replace('.', '-'))]);
+  }
+  // 1단위에 몇 원인지. 동·루피아처럼 값이 아주 작은 돈은 달러를 거쳐 계산해야 정확합니다.
+  async function fetchRate(id) {
+    const direct = () => firstPrice([yahoo(id + 'KRW=X')]);
+    const viaDollar = async () => {
+      const [won, other] = await Promise.all([firstPrice([yahoo(FX)]), firstPrice([yahoo(id + '=X')])]);
+      return won && other ? won / other : 0;
+    };
+    return ['VND', 'IDR', 'MNT', 'HUF'].includes(id) ? await viaDollar() || await direct() : await direct() || await viaDollar();
   }
   async function refreshPrices(force) {
     if (DEMO || !sb || !synced || market.busy) return;
     if (!force && Date.now() - market.at < 5 * 60000) return;
-    const stocks = ofKind('stock').filter(a => a.code);
+    const stocks = [...ofKind('stock'), ...ofKind('cash')].filter(a => a.code);
     if (!stocks.length) return;
     market.busy = true;
     market.at = Date.now();
@@ -1926,14 +1989,14 @@ table.matrix td:first-child, table.matrix th:first-child { position: sticky; lef
     if (stale) save(withChange({ usdRate: usdRate(), assets: data.assets.map(a => a.kind === 'stock' && a.code && live.has(a.code) ? { ...a, price: live.get(a.code).price, priceDay: todayDate } : a) }));
     else render();
   }
-  function priceStatus() {
-    const noCode = ofKind('stock').filter(a => !a.code).length;
+  function priceStatus(kind) {
+    const mine = ofKind(kind), noCode = mine.filter(a => !a.code).length;
     const time = new Date(market.at);
     const clock = `${String(time.getHours()).padStart(2, '0')}:${String(time.getMinutes()).padStart(2, '0')}`;
-    const failed = market.failed.map(code => code === FX ? '환율' : data.assets.find(a => a.code === code)?.name || code);
-    const text = DEMO ? '예시 시세예요. 실제 앱에서는 열 때마다 새로 받아와요.' : market.busy ? '현재가를 받아오는 중이에요.'
+    const failed = [...new Set(market.failed.map(code => mine.find(a => a.code === code)?.name || (code === FX && kind === 'stock' && mine.some(a => a.currency === 'USD') ? '달러 환율' : '')).filter(Boolean))];
+    const text = DEMO ? kind === 'cash' ? '예시 환율이에요. 실제 앱에서는 열 때마다 새로 받아와요.' : '예시 시세예요. 실제 앱에서는 열 때마다 새로 받아와요.' : market.busy ? (kind === 'cash' ? '환율을' : '현재가를') + ' 받아오는 중이에요.'
       : market.state === 'setup' ? '자동 업데이트를 쓰려면 주식 시세 설정(SQL)을 한 번 실행해 주세요.'
-      : market.state === 'fail' ? '현재가를 받아오지 못해 마지막 가격으로 보여요.'
+      : market.state === 'fail' ? (kind === 'cash' ? '환율을' : '현재가를') + ' 받아오지 못해 마지막 값으로 보여요.'
       : market.state === 'ok' ? `${clock}에 업데이트했어요.${failed.length ? ` 못 받은 것: ${failed.join(', ')}` : ''}` : '';
     return h('p.note', { style: 'margin:4px 0' }, text, noCode ? ` 종목코드가 없는 ${noCode}개는 눌러서 '찾기'를 해 주세요.` : '', !DEMO && !market.busy && market.state !== 'idle' ? [' ', h('button.link', { style: 'font-size:14px;padding:0', onclick: () => refreshPrices(true) }, '다시 받기')] : null);
   }
@@ -1978,26 +2041,64 @@ table.matrix td:first-child, table.matrix th:first-child { position: sticky; lef
 
   // ---------- 환전해 둔 돈 ----------
   // 주식·투자 안에 type 'cash'로 저장합니다. qty = 외화 금액, avg = 환전할 때 환율, price = 지금 환율 (모두 1단위 기준 원)
-  const MONEY = {
-    USD: { name: '달러', sign: '$', code: FX, unit: 1 },
-    JPY: { name: '엔', sign: '¥', code: 'JPYKRW=X', unit: 100 },
-    EUR: { name: '유로', sign: '€', code: 'EURKRW=X', unit: 1 }
-  };
+  // [코드, 이름, 기호, 환율을 말하는 단위]
+  const MONEY = Object.fromEntries([
+    ['USD', '달러', '$', 1, '미국'], ['JPY', '엔', '¥', 100, '일본'], ['EUR', '유로', '€', 1, '유럽'], ['CNY', '위안', 'CN¥', 1, '중국'], ['HKD', '홍콩 달러', 'HK$', 1, '홍콩'], ['TWD', '대만 달러', 'NT$', 1, '대만'],
+    ['GBP', '파운드', '£', 1, '영국'], ['AUD', '호주 달러', 'A$', 1, '호주'], ['CAD', '캐나다 달러', 'C$', 1, '캐나다'], ['NZD', '뉴질랜드 달러', 'NZ$', 1, '뉴질랜드'], ['CHF', '프랑', 'CHF ', 1, '스위스'], ['SGD', '싱가포르 달러', 'S$', 1, '싱가포르'],
+    ['THB', '바트', '฿', 1, '태국'], ['VND', '동', '₫', 100, '베트남'], ['PHP', '페소', '₱', 1, '필리핀'], ['IDR', '루피아', 'Rp ', 100, '인도네시아'], ['MYR', '링깃', 'RM ', 1, '말레이시아'], ['MOP', '파타카', 'MOP$', 1, '마카오'],
+    ['INR', '루피', '₹', 1, '인도'], ['MNT', '투그릭', '₮', 100, '몽골'], ['AED', '디르함', 'AED ', 1, '아랍에미리트'], ['TRY', '리라', '₺', 1, '튀르키예'], ['SEK', '스웨덴 크로나', 'SEK ', 1, '스웨덴'], ['NOK', '노르웨이 크로네', 'NOK ', 1, '노르웨이'],
+    ['DKK', '덴마크 크로네', 'DKK ', 1, '덴마크'], ['CZK', '코루나', 'CZK ', 1, '체코'], ['HUF', '포린트', 'HUF ', 100, '헝가리'], ['PLN', '즈워티', 'PLN ', 1, '폴란드'], ['MXN', '멕시코 페소', 'MX$', 1, '멕시코']
+  ].map(([id, name, sign, unit, place]) => [id, { name, sign, unit, place, code: id === 'USD' ? FX : id + 'KRW=X' }]));
   const isCash = a => a.kind === 'stock' && a.type === 'cash';
-  const tidy = value => value ? String(Number(value.toFixed(2))) : '';
-  function cashSheet(old) {
-    const a = old || { owner: 'joint', money: 'USD' };
+  const tidy = value => value ? String(Number(value.toFixed(value < 10 ? 4 : 2))) : '';
+  const moneyName = id => { const m = MONEY[id]; return `${m.place} ${m.name.replace(m.place + ' ', '')}`; };
+  const perUnit = id => (MONEY[id].unit === 1 ? '1' : MONEY[id].unit) + MONEY[id].name;
+  const fmtRate = value => fmt(Number(value.toFixed(value < 10 ? 4 : 2)));
+  // 같은 나라 돈을 묶습니다. 평균 환율 = 환전에 든 원화 합계 ÷ 외화 합계 (환율을 적은 것만)
+  function cashGroups(items) {
+    const groups = new Map();
+    for (const a of items.filter(isCash)) groups.set(a.money, [...(groups.get(a.money) || []), a]);
+    return [...groups].map(([id, list]) => {
+      const known = list.filter(a => a.avg > 0);
+      const knownQty = known.reduce((t, a) => t + a.qty, 0), cost = known.reduce((t, a) => t + a.qty * a.avg, 0);
+      return { id, list, qty: list.reduce((t, a) => t + a.qty, 0), value: total(list), knownQty, unknown: list.length - known.length,
+        avg: knownQty ? cost / knownQty : 0, gain: Math.round(total(known) - cost), ratio: cost ? (total(known) - cost) / cost : 0 };
+    });
+  }
+  function cashRow(g) {
+    const owners = new Set(g.list.map(a => a.owner)), owner = owners.size === 1 ? who([...owners][0]) : null;
+    return h('button.row', { onclick: () => cashGroupSheet(g) }, h('span.ic', { 'aria-hidden': 'true' }, '💵'),
+      h('span.mid', h('b', moneyName(g.id)), h('small', owner, owner ? ' · ' : '', MONEY[g.id].sign + fmt(g.qty)), g.avg ? h('small', `평균 ${fmtRate(g.avg * MONEY[g.id].unit)}원`) : null),
+      h('span.end', h('b', won(g.value)), g.avg ? h('small.' + (g.gain > 0 ? 'up' : g.gain < 0 ? 'down' : 'num'), `${signed(g.gain)} (${percent(g.ratio)})`) : null));
+  }
+  function cashGroupSheet(g) {
+    const m = MONEY[g.id], line = (label, value) => h('div', h('span', label), h('b.num', value));
+    openSheet(moneyName(g.id), sheet => {
+      const open = (...args) => { sheet.close(); cashSheet(...args); };
+      return { body: [h('div.info', line('가진 금액', m.sign + fmt(g.qty)), g.avg ? line(`평균 환율 (${perUnit(g.id)})`, fmtRate(g.avg * m.unit) + '원') : null,
+          line(`지금 환율 (${perUnit(g.id)})`, fmtRate(priceOf(g.list[0]) * m.unit) + '원'), line('원화로', won(g.value)), g.avg ? line('환차익', `${signed(g.gain)}원 (${percent(g.ratio)})`) : null),
+        g.unknown ? h('p.note', g.avg ? `환전할 때 환율을 적은 ${m.sign}${fmt(g.knownQty)}만으로 계산했어요. 나머지 ${g.unknown}건도 눌러서 적으면 함께 계산돼요.` : '아래 기록을 눌러 환전할 때 환율을 적으면 평균 환율이 나와요.') : null,
+        h('div', h('div.day', h('span', `환전 기록 ${g.list.length}건`)), [...g.list].sort((x, y) => (y.date || '').localeCompare(x.date || '')).map(a => h('button.row', { onclick: () => open(a) },
+          h('span.mid', h('b', m.sign + fmt(a.qty)), h('small', who(a.owner), ' · ', a.date ? `${a.date.slice(0, 4)}년 ${shortDay(a.date)}` : '날짜 없음', a.name && a.name !== `환전한 ${m.name}` ? ` · ${a.name}` : '')),
+          h('span.end', h('b', a.avg ? fmtRate(a.avg * m.unit) + '원' : '환율 없음')), icon('next', 'chev'))))],
+        foot: h('button.btn.main.big-btn', { onclick: () => open(null, g.id) }, '+ 환전 기록 추가') };
+    });
+  }
+  function cashSheet(old, preset) {
+    const a = old || { owner: 'joint', money: preset || 'USD', date: todayDate };
     const amount = decimalInput(a.qty, { placeholder: '예: 1200' });
     const bought = decimalInput('', { placeholder: '모르면 비워 두세요' }), rate = decimalInput('');
-    const name = h('input', { value: a.name || '', maxLength: 40, placeholder: '예: 여행 자금, 증권사 예수금', autocomplete: 'off' });
+    const name = h('input', { value: a.name || '', maxLength: 40, placeholder: '예: 여행 자금', autocomplete: 'off' });
+    const day = h('input', { type: 'date', value: a.date || '' });
     const owner = choice(ownerOptions(), a.owner || 'joint');
     const info = h('div.info', { hidden: true });
     const boughtField = field('', bought), rateField = field('', rate), amountField = field('', amount);
     let touched = false, asked = 0;
-    const money = choice(Object.entries(MONEY).map(([id, m]) => [id, m.name]), a.money, () => load(), 'seg');
+    const money = h('select', { onchange: () => load() }, Object.keys(MONEY).map(id => new Option(`${moneyName(id)} (${id})`, id)));
+    money.value = a.money;
     const read = () => {
       const m = MONEY[money.value];
-      return { ...a, kind: 'stock', type: 'cash', money: money.value, currency: 'KRW', code: m.code, name: name.value.trim() || `환전한 ${m.name}`, org: '', note: a.note || '', owner: owner.value,
+      return { ...a, kind: 'stock', type: 'cash', money: money.value, currency: 'KRW', code: m.code, name: name.value.trim() || `환전한 ${m.name}`, org: '', note: a.note || '', owner: owner.value, date: day.value,
         qty: parseDecimal(amount.value), avg: parseDecimal(bought.value) / m.unit, price: parseDecimal(rate.value) / m.unit };
     };
     function refresh() {
@@ -2008,7 +2109,7 @@ table.matrix td:first-child, table.matrix th:first-child { position: sticky; lef
     // 통화를 고르면 그 통화의 환율을 채웁니다.
     function load() {
       const id = money.value, m = MONEY[id], mine = old && id === a.money, turn = ++asked;
-      const per = m.unit === 1 ? `1${m.name}` : `${m.unit}${m.name}`;
+      const per = perUnit(id);
       amountField.firstChild.textContent = `가진 금액 (${m.name})`;
       boughtField.firstChild.textContent = `환전할 때 환율 (${per})`;
       rateField.firstChild.textContent = `지금 환율 (${per})`;
@@ -2020,7 +2121,7 @@ table.matrix td:first-child, table.matrix th:first-child { position: sticky; lef
     }
     for (const box of [amountField, boughtField, rateField]) box.prepend(document.createTextNode(' '));
     rate.addEventListener('input', () => { touched = true; });
-    openSheet(old ? a.name : '환전한 돈 추가', sheet => {
+    openSheet(old ? '환전 기록 고치기' : '환전한 돈 추가', sheet => {
       const submit = () => {
         const next = read();
         if (!next.qty) { amount.focus(); return sheet.error('가진 금액을 숫자로 적어 주세요.'); }
@@ -2038,8 +2139,8 @@ table.matrix td:first-child, table.matrix th:first-child { position: sticky; lef
         save(withChange({ assets: data.assets.filter(x => x.id !== a.id) }), '삭제했어요.');
         sheet.close();
       };
-      return { body: h('form', { style: 'display:contents', oninput: refresh, onsubmit: event => { event.preventDefault(); submit(); } }, money, amountField, h('div.two', boughtField, rateField), info, field('이름 (선택)', name), h('div.field', '누구 것인가요?', owner),
-          h('p.note', '지금 환율은 앱을 열 때 자동으로 바뀌어요.'), h('button', { type: 'submit', hidden: true })),
+      return { body: h('form', { style: 'display:contents', oninput: refresh, onsubmit: event => { event.preventDefault(); submit(); } }, field('어느 나라 돈인가요?', money), amountField, h('div.two', boughtField, rateField), info, h('div.two', field('환전한 날', day), field('이름 (선택)', name)), h('div.field', '누구 것인가요?', owner),
+          h('p.note', '환전할 때마다 따로 추가하면 같은 나라 돈끼리 평균 환율을 계산해요. 지금 환율은 앱을 열 때 자동으로 바뀌어요.'), h('button', { type: 'submit', hidden: true })),
         foot: h('div.btns', old ? h('button.btn.bad.fix.big-btn', { style: 'width:auto', onclick: remove }, '삭제') : null, h('button.btn.main.big-btn', { onclick: submit }, '저장')) };
     });
     load();
